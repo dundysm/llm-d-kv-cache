@@ -34,6 +34,40 @@ from utils.system import setup_logging
 # Minimum interval between child process health checks in the monitoring loop
 PROCESS_HEALTH_CHECK_INTERVAL_SECONDS = 1.0
 
+# On shutdown, how long all children together get to exit on their own. It
+# stays below the 30 s default terminationGracePeriodSeconds of a pod, so the
+# evictor can still kill the rest before the kubelet kills the pod.
+SHUTDOWN_GRACE_SECONDS = 20.0
+
+# How long to wait for the children killed at shutdown to be reaped.
+SHUTDOWN_KILL_WAIT_SECONDS = 5.0
+
+
+def stop_processes(processes, logger, grace=SHUTDOWN_GRACE_SECONDS, kill_wait=SHUTDOWN_KILL_WAIT_SECONDS):
+    """Waits for processes to exit after shutdown and kills the rest; returns those still alive.
+
+    All processes share one deadline, so stuck children cannot use up the
+    grace period one after another. A child that does not exit gets SIGKILL,
+    not SIGTERM: a forked child inherits the evictor's SIGTERM handler, which
+    only sets the shutdown events again and leaves it running. SIGKILL also
+    ends a child that waits in a killable kernel call, such as a hung NFS
+    request.
+    """
+    deadline = time.monotonic() + grace
+    for process in processes:
+        process.join(max(0.0, deadline - time.monotonic()))
+    stuck = [process for process in processes if process.is_alive()]
+    for process in stuck:
+        logger.warning(f"{process.name} did not exit within {grace:.0f}s of shutdown, killing it")
+        process.kill()
+    deadline = time.monotonic() + kill_wait
+    for process in stuck:
+        process.join(max(0.0, deadline - time.monotonic()))
+    survivors = [process for process in stuck if process.is_alive()]
+    for process in survivors:
+        logger.error(f"{process.name} did not exit after SIGKILL (blocked in the kernel)")
+    return survivors
+
 
 class PVCEvictor:
     """Main evictor controller coordinating N+2 processes (N crawlers + activator + deleter)."""
@@ -172,8 +206,11 @@ class PVCEvictor:
         process.start()
         return process
 
-    def run(self):
-        """Main coordination loop - spawns and manages all processes."""
+    def run(self) -> bool:
+        """Main coordination loop - spawns and manages all processes.
+
+        Returns False when a child process could not be stopped at shutdown.
+        """
         total_processes = self.config.num_crawler_processes + 2
         if self.config.enable_dir_cleanup:
             total_processes += 1
@@ -407,34 +444,15 @@ class PVCEvictor:
             self.shutdown_event.set()
             self.deletion_event.clear()
 
-            # Wait for processes to finish
-            for process in crawler_processes:
-                process.join(timeout=10)
-                if process.is_alive():
-                    self.logger.warning(f"Process {process.name} did not terminate, forcing...")
-                    process.terminate()
-                    process.join(timeout=5)
-
-            activator_process_obj.join(timeout=10)
-            if activator_process_obj.is_alive():
-                activator_process_obj.terminate()
-                activator_process_obj.join(timeout=5)
-
-            deleter_process_obj.join(timeout=30)  # Give deleter more time to finish batch
-            if deleter_process_obj.is_alive():
-                self.logger.warning(f"Deleter P{deleter_process_num} did not terminate, forcing...")
-                deleter_process_obj.terminate()
-                deleter_process_obj.join(timeout=5)
-
-            if self.config.enable_dir_cleanup and folder_cleaner_process_obj:
-                cleaner_process_num = self.config.num_crawler_processes + 3
-                folder_cleaner_process_obj.join(timeout=10)
-                if folder_cleaner_process_obj.is_alive():
-                    self.logger.warning(f"Folder Cleaner P{cleaner_process_num} did not terminate, forcing...")
-                    folder_cleaner_process_obj.terminate()
-                    folder_cleaner_process_obj.join(timeout=5)
-
-            self.logger.info("All processes stopped")
+            children = [*crawler_processes, activator_process_obj, deleter_process_obj]
+            if folder_cleaner_process_obj:
+                children.append(folder_cleaner_process_obj)
+            survivors = stop_processes(children, self.logger)
+            if survivors:
+                self.logger.error(f"Shutdown incomplete: {', '.join(p.name for p in survivors)} still running")
+            else:
+                self.logger.info("All processes stopped")
+        return not survivors
 
 
 def main():
@@ -466,11 +484,18 @@ def main():
 
         evictor = PVCEvictor(config)
         print("PVC Evictor initialized, starting coordination loop...", flush=True)
-        evictor.run()
+        stopped = evictor.run()
     except Exception as e:
         print(f"FATAL ERROR during startup: {e}", flush=True)
         traceback.print_exc()
         sys.exit(1)
+
+    if not stopped:
+        # At exit, multiprocessing joins every child without a timeout, so a
+        # child that survived SIGKILL would keep the evictor from exiting.
+        logging.shutdown()
+        sys.stdout.flush()
+        os._exit(1)
 
 
 if __name__ == "__main__":

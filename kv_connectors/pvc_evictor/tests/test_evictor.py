@@ -103,7 +103,7 @@ def test_children_that_exit_for_shutdown_are_not_restarted(tmp_path, monkeypatch
     monkeypatch.setattr(evictor_module, "PROCESS_HEALTH_CHECK_INTERVAL_SECONDS", 0.0)
     evictor.result_queue = ShutdownResultQueue(evictor)
 
-    evictor.run()
+    assert evictor.run(), "children that exited were reported as still running"
 
     started = [p.name for p in FakeProcess.instances]
     assert len(started) == 5, f"restarted during shutdown: {started}"
@@ -181,7 +181,8 @@ def test_deleter_that_exits_late_is_replaced_once(tmp_path, monkeypatch):
     monkeypatch.setattr(evictor_module, "PROCESS_HEALTH_CHECK_INTERVAL_SECONDS", 0.0)
     evictor.result_queue = LateExitResultQueue(evictor)
 
-    evictor.run()
+    # SIGKILL does nothing here, so shutdown cannot stop the children.
+    assert evictor.run() is False
 
     deleters = [p for p in FakeProcess.instances if p.name.startswith("Deleter")]
     assert len(deleters) == 2

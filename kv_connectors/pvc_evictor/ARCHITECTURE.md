@@ -263,8 +263,11 @@ The final check is best effort, not atomic with a concurrent read or unlink.
 2. Main sets `shutdown_event` and clears `deletion_event`
 3. All child processes check `shutdown_event` in their loops
 4. Processes exit gracefully
-5. Main waits for all processes to finish (with timeout)
-6. Force terminate if processes don't exit within timeout
+5. Main waits up to 20 s in total for all processes to finish
+6. Main sends SIGKILL to the processes still running (SIGTERM would only run the
+   handler they inherit) and logs any that survive it
+7. If a process survives SIGKILL, main exits with status 1 without the join that
+   `multiprocessing` runs at exit, so the pod does not hang until the kubelet kills it
 
 ## See Also
 
